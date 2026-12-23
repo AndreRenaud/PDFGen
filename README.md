@@ -11,8 +11,11 @@ Useful for embedding into other programs that require rudimentary PDF output.
 
 Supports the following PDF features
 * Text of various fonts/sizes/colours/rotation (including TrueType Fonts)
+    * UTF-8 input (Windows-1252 characters with the standard fonts)
+    * Word wrapping & alignment/justification
+    * Basic BBCode formatting (bold, italic, colour, links)
 * Primitive drawing elements
-    * Lines
+    * Lines (solid or dashed)
     * Rectangles
     * Filled Rectangles
     * Polygons
@@ -22,18 +25,20 @@ Supports the following PDF features
     * Custom Paths
 * Bookmarks / Links
 * Barcodes
-    * Code-128A
+    * Code-128 (code set B)
     * Code-39
     * EAN-13
     * UPC-A
     * EAN-8
     * UPC-E
-    * QR codes
+    * QR codes (up to 106 bytes)
 * Embedded images
-    * PPM/PGM/PBM (binary & ASCII formats)
+    * PPM/PGM/PBM (binary & ASCII formats, 8-bit)
     * JPEG
-    * PNG (Alpha Channels are not supported)
-    * BMP
+    * PNG (alpha channels & interlacing are not supported)
+    * BMP (uncompressed 24/32-bit)
+    * Raw RGB/grayscale buffers
+* Per-page sizes
 * Password protected/encrypted output (AES-256, as defined by PDF 2.0)
 
 Example usage
@@ -48,7 +53,7 @@ int main(void) {
         .title = "My document",
         .author = "My name",
         .subject = "My subject",
-        .date = "Today"
+        .date = "20240101120000Z"
     };
     struct pdf_doc *pdf = pdf_create(PDF_A4_WIDTH, PDF_A4_HEIGHT, &info);
     pdf_set_font(pdf, "Times-Roman");
