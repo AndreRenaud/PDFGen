@@ -30,6 +30,7 @@ RUN apt-get update && apt-get install --no-install-recommends -y \
 	python3 \
 	python3-pip \
 	python3-setuptools \
+	qpdf \
 	software-properties-common \
 	tzdata \
 	valgrind \
@@ -37,6 +38,11 @@ RUN apt-get update && apt-get install --no-install-recommends -y \
 	xxd \
 	xz-utils \
 	zbar-tools
+
+# Ubuntu 26.04 hosts have an AppArmor profile for /usr/bin/qpdf. It also
+# applies in rootless containers, where it denies access to /src. A copy at a
+# different path is not confined.
+RUN cp /usr/bin/qpdf /usr/local/bin/qpdf
 
 # clang-format is pinned so that CI and developer machines format identically;
 # the Ubuntu package (v18) formats compound literals differently to v19+

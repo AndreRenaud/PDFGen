@@ -34,7 +34,7 @@ Supports the following PDF features
     * JPEG
     * PNG (Alpha Channels are not supported)
     * BMP
-* Password protected/encrypted output (RC4 40-bit)
+* Password protected/encrypted output (AES-256, as defined by PDF 2.0)
 
 Example usage
 =============

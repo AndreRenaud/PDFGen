@@ -15,4 +15,9 @@ doxygen.log
 tests/massive-file
 output_encrypted.pdf
 output_encrypted.txt
+output_encrypted.qpdf
+output_encrypted_nopw.pdf
+output_rewritten.pdf
+output_decrypted.pdf
+output_compare.pdf
 scan-results/
