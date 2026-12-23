@@ -92,6 +92,7 @@
  * y    curveto.
  */
 
+#define _CRT_RAND_S 1 // For rand_s, the source of encryption keys on Windows
 #if defined(_MSC_VER)
 #define _CRT_SECURE_NO_WARNINGS 1 // Drop the MSVC complaints about snprintf
 #define _USE_MATH_DEFINES
@@ -1627,20 +1628,36 @@ static int pdf_get_bookmark_count(const struct pdf_object *obj)
     return count;
 }
 
+struct pdf_aes {
+    uint8_t round_keys[16 * 15]; /* Initial key, plus one per round */
+    int rounds;                  /* 10 for AES-128, 14 for AES-256 */
+};
+
+struct pdf_crypt {
+    struct pdf_aes aes; /* The AES-256 file encryption key */
+    /* Encryption dictionary entries: password validation strings (/U, /O),
+     * the file key wrapped by the password (/UE, /OE) and /Perms */
+    uint8_t u[48], ue[32], o[48], oe[32], perms[16];
+};
+
 /* Forward declarations for encryption helpers used by
  * pdf_save_object_internal
  */
-#define PDF_CRYPT_KEY_LEN 5 /* 40-bit key = 5 bytes */
-struct pdf_crypt {
-    uint8_t file_key[PDF_CRYPT_KEY_LEN];
-};
-static bool pdf_crypt_write_string(const struct pdf_crypt *crypt,
-                                   int obj_index, const char *str, FILE *fp);
-static bool pdf_crypt_write_stream(const struct pdf_crypt *crypt,
-                                   int obj_index, const struct dstr *stream,
-                                   FILE *fp);
-static void pdf_crypt_data(const struct pdf_crypt *crypt, int obj_index,
-                           uint8_t *data, size_t len);
+static uint8_t *pdf_crypt_data(struct pdf_doc *pdf,
+                               const struct pdf_crypt *crypt,
+                               const void *data, size_t len, size_t *out_len);
+static int pdf_crypt_write_stream(struct pdf_doc *pdf,
+                                  const struct pdf_crypt *crypt,
+                                  const struct dstr *stream, FILE *fp);
+
+static void pdf_print_hex(FILE *fp, const char *prefix, const uint8_t *data,
+                          size_t len)
+{
+    fprintf(fp, "%s<", prefix);
+    for (size_t i = 0; i < len; i++)
+        fprintf(fp, "%02x", data[i]);
+    fputc('>', fp);
+}
 
 static void pdf_print_escaped_string(FILE *fp, const char *str)
 {
@@ -1654,18 +1671,22 @@ static void pdf_print_escaped_string(FILE *fp, const char *str)
 
 /*
  * Write a PDF string value to fp.
- * If crypt is non-NULL, the string is RC4-encrypted and written as
+ * If crypt is non-NULL, the string is encrypted and written as
  * <hexbytes>. Otherwise it is written as a literal (escaped) string (...).
  * Returns 0 on success, < 0 on error (pdf error is set).
  */
-static int pdf_write_string_val(struct pdf_doc *pdf, FILE *fp, int obj_index,
+static int pdf_write_string_val(struct pdf_doc *pdf, FILE *fp,
                                 const char *str,
                                 const struct pdf_crypt *crypt)
 {
     if (crypt) {
-        if (!pdf_crypt_write_string(crypt, obj_index, str, fp))
-            return pdf_set_err(pdf, -ENOMEM,
-                               "Out of memory encrypting string");
+        size_t len;
+        uint8_t *buf = pdf_crypt_data(pdf, crypt, str, strlen(str), &len);
+
+        if (!buf)
+            return pdf->errval;
+        pdf_print_hex(fp, "", buf, len);
+        free(buf);
     } else {
         fputc('(', fp);
         pdf_print_escaped_string(fp, str);
@@ -1678,7 +1699,7 @@ static int pdf_write_string_val(struct pdf_doc *pdf, FILE *fp, int obj_index,
  * Internal object-save routine shared by encrypted and unencrypted paths.
  * When crypt is NULL the object is written in plain text (PDF literal strings
  * and raw stream bytes).  When crypt is non-NULL, string values are encrypted
- * and written as hex strings, and stream payload bytes are RC4-encrypted.
+ * and written as hex strings, and stream payload bytes are encrypted.
  */
 static int pdf_save_object_internal(struct pdf_doc *pdf, FILE *fp, int index,
                                     const struct pdf_crypt *crypt)
@@ -1698,11 +1719,9 @@ static int pdf_save_object_internal(struct pdf_doc *pdf, FILE *fp, int index,
     case OBJ_stream:
     case OBJ_image: {
         if (crypt) {
-            if (!pdf_crypt_write_stream(crypt, index, &object->stream.stream,
-                                        fp))
-                return pdf_set_err(pdf, -ENOMEM,
-                                   "Out of memory encrypting stream %d",
-                                   index);
+            if (pdf_crypt_write_stream(pdf, crypt, &object->stream.stream,
+                                       fp) < 0)
+                return pdf->errval;
         } else {
             fwrite(dstr_data(&object->stream.stream),
                    dstr_len(&object->stream.stream), 1, fp);
@@ -1724,7 +1743,6 @@ static int pdf_save_object_internal(struct pdf_doc *pdf, FILE *fp, int index,
             /* The date requires a "D:" prefix; skip it when empty */
             {"CreationDate", info->date[0] ? date : ""},
         };
-        int e;
 
         snprintf(date, sizeof(date), "D:%s", info->date);
         fprintf(fp, "<<\r\n");
@@ -1732,9 +1750,8 @@ static int pdf_save_object_internal(struct pdf_doc *pdf, FILE *fp, int index,
             if (!fields[i].value[0])
                 continue;
             fprintf(fp, "  /%s ", fields[i].key);
-            if ((e = pdf_write_string_val(pdf, fp, index, fields[i].value,
-                                          crypt)) < 0)
-                return e;
+            if (pdf_write_string_val(pdf, fp, fields[i].value, crypt) < 0)
+                return pdf->errval;
             fprintf(fp, "\r\n");
         }
         fprintf(fp, ">>\r\n");
@@ -1810,7 +1827,6 @@ static int pdf_save_object_internal(struct pdf_doc *pdf, FILE *fp, int index,
 
     case OBJ_bookmark: {
         const struct pdf_object *parent, *other;
-        int e;
 
         parent = object->bookmark.parent;
         if (!parent)
@@ -1823,9 +1839,8 @@ static int pdf_save_object_internal(struct pdf_doc *pdf, FILE *fp, int index,
                 "  /Parent %d 0 R\r\n"
                 "  /Title ",
                 object->bookmark.page->index, pdf->height, parent->index);
-        if ((e = pdf_write_string_val(pdf, fp, index, object->bookmark.name,
-                                      crypt)) < 0)
-            return e;
+        if (pdf_write_string_val(pdf, fp, object->bookmark.name, crypt) < 0)
+            return pdf->errval;
         fprintf(fp, "\r\n");
         int nchildren = flexarray_size(&object->bookmark.children);
         if (nchildren > 0) {
@@ -1913,7 +1928,6 @@ static int pdf_save_object_internal(struct pdf_doc *pdf, FILE *fp, int index,
         break;
 
     case OBJ_cid_font: {
-        int e;
 
         // CIDFontType2 descendant for the Type0 font.
         // /W specifies per-glyph advance widths in thousandths-of-em for
@@ -1928,11 +1942,11 @@ static int pdf_save_object_internal(struct pdf_doc *pdf, FILE *fp, int index,
                 "  /CIDSystemInfo <<\r\n"
                 "    /Registry ",
                 object->cid_font.font_name);
-        if ((e = pdf_write_string_val(pdf, fp, index, "Adobe", crypt)) < 0)
-            return e;
+        if (pdf_write_string_val(pdf, fp, "Adobe", crypt) < 0)
+            return pdf->errval;
         fprintf(fp, "\r\n    /Ordering ");
-        if ((e = pdf_write_string_val(pdf, fp, index, "Identity", crypt)) < 0)
-            return e;
+        if (pdf_write_string_val(pdf, fp, "Identity", crypt) < 0)
+            return pdf->errval;
         fprintf(fp,
                 "\r\n"
                 "    /Supplement 0\r\n"
@@ -2007,6 +2021,9 @@ static int pdf_save_object_internal(struct pdf_doc *pdf, FILE *fp, int index,
                     "  /Outlines %d 0 R\r\n"
                     "  /PageMode /UseOutlines\r\n",
                     outline->index);
+        if (crypt) /* AES-256 is an extension to PDF 1.7, adopted by 2.0 */
+            fprintf(fp, "  /Extensions << /ADBE << /BaseVersion /1.7 "
+                        "/ExtensionLevel 8 >> >>\r\n");
         fprintf(fp,
                 "  /Pages %d 0 R\r\n"
                 ">>\r\n",
@@ -2024,11 +2041,9 @@ static int pdf_save_object_internal(struct pdf_doc *pdf, FILE *fp, int index,
                 object->link.llx, object->link.lly, object->link.urx,
                 object->link.ury);
         if (object->link.uri) {
-            int e;
             fprintf(fp, "  /A <</Type /Action /S /URI /URI ");
-            if ((e = pdf_write_string_val(pdf, fp, index, object->link.uri,
-                                          crypt)) < 0)
-                return e;
+            if (pdf_write_string_val(pdf, fp, object->link.uri, crypt) < 0)
+                return pdf->errval;
             fprintf(fp, ">>\r\n");
         } else {
             fprintf(fp, "  /Dest [%d 0 R /XYZ %f %f null]\r\n",
@@ -2061,325 +2076,474 @@ static uint64_t hash(uint64_t hash, const void *data, size_t len)
     return hash;
 }
 
-/* ========== PDF Standard Security Handler (Rev 2, 40-bit RC4) ========== */
-
-/* Standard padding string defined in the PDF specification */
-static const uint8_t pdf_crypt_padding[32] = {
-    0x28, 0xBF, 0x4E, 0x5E, 0x4E, 0x75, 0x8A, 0x41, 0x64, 0x00, 0x4E,
-    0x56, 0xFF, 0xFA, 0x01, 0x08, 0x2E, 0x2E, 0x00, 0xB6, 0xD0, 0x68,
-    0x3E, 0x80, 0x2F, 0x0C, 0xA9, 0xFE, 0x64, 0x53, 0x69, 0x7A};
-
-/* ----- MD5 ----------------------------------------------------------------
+/* ===== PDF Standard Security Handler, revision 6 (AES-256) =====
+ * The encryption defined by PDF 2.0 (ISO 32000-2, section 7.6): strings and
+ * streams are AES-256-CBC encrypted with a random file key, which is stored
+ * in the encryption dictionary, wrapped by keys derived from the password.
  */
 
-#define PDF_MD5_ROTL(x, n) (((x) << (n)) | ((x) >> (32 - (n))))
+/* ----- AES (FIPS 197), encryption direction only ----- */
 
-static void pdf_md5(const uint8_t *data, size_t len, uint8_t digest[16])
+static const uint8_t pdf_aes_sbox[256] = {
+    0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5, 0x30, 0x01, 0x67, 0x2b,
+    0xfe, 0xd7, 0xab, 0x76, 0xca, 0x82, 0xc9, 0x7d, 0xfa, 0x59, 0x47, 0xf0,
+    0xad, 0xd4, 0xa2, 0xaf, 0x9c, 0xa4, 0x72, 0xc0, 0xb7, 0xfd, 0x93, 0x26,
+    0x36, 0x3f, 0xf7, 0xcc, 0x34, 0xa5, 0xe5, 0xf1, 0x71, 0xd8, 0x31, 0x15,
+    0x04, 0xc7, 0x23, 0xc3, 0x18, 0x96, 0x05, 0x9a, 0x07, 0x12, 0x80, 0xe2,
+    0xeb, 0x27, 0xb2, 0x75, 0x09, 0x83, 0x2c, 0x1a, 0x1b, 0x6e, 0x5a, 0xa0,
+    0x52, 0x3b, 0xd6, 0xb3, 0x29, 0xe3, 0x2f, 0x84, 0x53, 0xd1, 0x00, 0xed,
+    0x20, 0xfc, 0xb1, 0x5b, 0x6a, 0xcb, 0xbe, 0x39, 0x4a, 0x4c, 0x58, 0xcf,
+    0xd0, 0xef, 0xaa, 0xfb, 0x43, 0x4d, 0x33, 0x85, 0x45, 0xf9, 0x02, 0x7f,
+    0x50, 0x3c, 0x9f, 0xa8, 0x51, 0xa3, 0x40, 0x8f, 0x92, 0x9d, 0x38, 0xf5,
+    0xbc, 0xb6, 0xda, 0x21, 0x10, 0xff, 0xf3, 0xd2, 0xcd, 0x0c, 0x13, 0xec,
+    0x5f, 0x97, 0x44, 0x17, 0xc4, 0xa7, 0x7e, 0x3d, 0x64, 0x5d, 0x19, 0x73,
+    0x60, 0x81, 0x4f, 0xdc, 0x22, 0x2a, 0x90, 0x88, 0x46, 0xee, 0xb8, 0x14,
+    0xde, 0x5e, 0x0b, 0xdb, 0xe0, 0x32, 0x3a, 0x0a, 0x49, 0x06, 0x24, 0x5c,
+    0xc2, 0xd3, 0xac, 0x62, 0x91, 0x95, 0xe4, 0x79, 0xe7, 0xc8, 0x37, 0x6d,
+    0x8d, 0xd5, 0x4e, 0xa9, 0x6c, 0x56, 0xf4, 0xea, 0x65, 0x7a, 0xae, 0x08,
+    0xba, 0x78, 0x25, 0x2e, 0x1c, 0xa6, 0xb4, 0xc6, 0xe8, 0xdd, 0x74, 0x1f,
+    0x4b, 0xbd, 0x8b, 0x8a, 0x70, 0x3e, 0xb5, 0x66, 0x48, 0x03, 0xf6, 0x0e,
+    0x61, 0x35, 0x57, 0xb9, 0x86, 0xc1, 0x1d, 0x9e, 0xe1, 0xf8, 0x98, 0x11,
+    0x69, 0xd9, 0x8e, 0x94, 0x9b, 0x1e, 0x87, 0xe9, 0xce, 0x55, 0x28, 0xdf,
+    0x8c, 0xa1, 0x89, 0x0d, 0xbf, 0xe6, 0x42, 0x68, 0x41, 0x99, 0x2d, 0x0f,
+    0xb0, 0x54, 0xbb, 0x16,
+};
+
+static void pdf_aes_init(struct pdf_aes *aes, const uint8_t *key,
+                         size_t key_len)
 {
-    static const uint32_t T[64] = {
-        0xd76aa478u, 0xe8c7b756u, 0x242070dbu, 0xc1bdceeeu, 0xf57c0fafu,
-        0x4787c62au, 0xa8304613u, 0xfd469501u, 0x698098d8u, 0x8b44f7afu,
-        0xffff5bb1u, 0x895cd7beu, 0x6b901122u, 0xfd987193u, 0xa679438eu,
-        0x49b40821u, 0xf61e2562u, 0xc040b340u, 0x265e5a51u, 0xe9b6c7aau,
-        0xd62f105du, 0x02441453u, 0xd8a1e681u, 0xe7d3fbc8u, 0x21e1cde6u,
-        0xc33707d6u, 0xf4d50d87u, 0x455a14edu, 0xa9e3e905u, 0xfcefa3f8u,
-        0x676f02d9u, 0x8d2a4c8au, 0xfffa3942u, 0x8771f681u, 0x6d9d6122u,
-        0xfde5380cu, 0xa4beea44u, 0x4bdecfa9u, 0xf6bb4b60u, 0xbebfbc70u,
-        0x289b7ec6u, 0xeaa127fau, 0xd4ef3085u, 0x04881d05u, 0xd9d4d039u,
-        0xe6db99e5u, 0x1fa27cf8u, 0xc4ac5665u, 0xf4292244u, 0x432aff97u,
-        0xab9423a7u, 0xfc93a039u, 0x655b59c3u, 0x8f0ccc92u, 0xffeff47du,
-        0x85845dd1u, 0x6fa87e4fu, 0xfe2ce6e0u, 0xa3014314u, 0x4e0811a1u,
-        0xf7537e82u, 0xbd3af235u, 0x2ad7d2bbu, 0xeb86d391u};
-    static const uint8_t s[64] = {
-        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
-        5, 9,  14, 20, 5, 9,  14, 20, 5, 9,  14, 20, 5, 9,  14, 20,
-        4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
-        6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21};
+    const size_t nk = key_len / 4;
+    uint8_t *rk = aes->round_keys;
+    uint8_t rcon = 1;
 
-    uint32_t a0 = 0x67452301u, b0 = 0xefcdab89u, c0 = 0x98badcfeu,
-             d0 = 0x10325476u;
+    aes->rounds = (int)nk + 6;
+    memcpy(rk, key, key_len);
+    for (size_t i = nk; i < 4 * (nk + 7); i++) {
+        uint8_t t[4];
 
-    /* Process data in 512-bit (64-byte) blocks, with padding */
-    size_t padded = ((len + 8) / 64 + 1) * 64;
-    uint8_t buf[128] = {0}; /* All callers hash at most 76 bytes */
-    memcpy(buf, data, len);
-    buf[len] = 0x80;
-    uint64_t bits = (uint64_t)len * 8;
-    for (int i = 0; i < 8; i++)
-        buf[padded - 8 + i] = (uint8_t)(bits >> (8 * i));
-
-    for (size_t offset = 0; offset < padded; offset += 64) {
-        uint32_t M[16];
-        for (int i = 0; i < 16; i++) {
-            M[i] = (uint32_t)buf[offset + i * 4] |
-                   ((uint32_t)buf[offset + i * 4 + 1] << 8) |
-                   ((uint32_t)buf[offset + i * 4 + 2] << 16) |
-                   ((uint32_t)buf[offset + i * 4 + 3] << 24);
+        memcpy(t, &rk[4 * (i - 1)], 4);
+        if (i % nk == 0) {
+            const uint8_t first = t[0];
+            t[0] = pdf_aes_sbox[t[1]] ^ rcon;
+            t[1] = pdf_aes_sbox[t[2]];
+            t[2] = pdf_aes_sbox[t[3]];
+            t[3] = pdf_aes_sbox[first];
+            rcon = (uint8_t)((rcon << 1) ^ ((rcon >> 7) * 0x1b));
+        } else if (nk > 6 && i % nk == 4) {
+            for (int j = 0; j < 4; j++)
+                t[j] = pdf_aes_sbox[t[j]];
         }
-        uint32_t A = a0, B = b0, C = c0, D = d0;
-        for (int i = 0; i < 64; i++) {
-            uint32_t F, g;
-            if (i < 16) {
-                F = (B & C) | (~B & D);
-                g = (uint32_t)i;
-            } else if (i < 32) {
-                F = (D & B) | (~D & C);
-                g = (uint32_t)(5 * i + 1) % 16;
-            } else if (i < 48) {
-                F = B ^ C ^ D;
-                g = (uint32_t)(3 * i + 5) % 16;
-            } else {
-                F = C ^ (B | ~D);
-                g = (uint32_t)(7 * i) % 16;
+        for (int j = 0; j < 4; j++)
+            rk[4 * i + j] = rk[4 * (i - nk) + j] ^ t[j];
+    }
+}
+
+static void pdf_aes_encrypt_block(const struct pdf_aes *aes, uint8_t s[16])
+{
+    for (int i = 0; i < 16; i++)
+        s[i] ^= aes->round_keys[i];
+
+    for (int round = 1; round <= aes->rounds; round++) {
+        uint8_t t[16];
+
+        /* SubBytes & ShiftRows */
+        for (int i = 0; i < 16; i++)
+            t[i] = pdf_aes_sbox[s[(i + 4 * (i % 4)) % 16]];
+
+        /* MixColumns, which the final round skips */
+        for (int c = 0; c < 16 && round != aes->rounds; c += 4) {
+            const uint8_t first = t[c];
+            const uint8_t all = t[c] ^ t[c + 1] ^ t[c + 2] ^ t[c + 3];
+
+            for (int r = 0; r < 4; r++) {
+                const uint8_t x = t[c + r] ^ (r == 3 ? first : t[c + r + 1]);
+                t[c + r] ^= all ^ (uint8_t)((x << 1) ^ ((x >> 7) * 0x1b));
             }
-            F = F + A + T[i] + M[g];
-            A = D;
-            D = C;
-            C = B;
-            B = B + PDF_MD5_ROTL(F, s[i]);
         }
-        a0 += A;
-        b0 += B;
-        c0 += C;
-        d0 += D;
-    }
 
-    for (int i = 0; i < 4; i++) {
-        digest[i] = (uint8_t)(a0 >> (8 * i));
-        digest[4 + i] = (uint8_t)(b0 >> (8 * i));
-        digest[8 + i] = (uint8_t)(c0 >> (8 * i));
-        digest[12 + i] = (uint8_t)(d0 >> (8 * i));
+        for (int i = 0; i < 16; i++)
+            s[i] = t[i] ^ aes->round_keys[16 * round + i];
     }
 }
 
-/* ----- RC4 ----------------------------------------------------------------
- */
-
-static void pdf_rc4(const uint8_t *key, size_t keylen, uint8_t *data,
-                    size_t datalen)
+/* CBC encrypt data in place. len must be a multiple of 16 */
+static void pdf_aes_cbc(const struct pdf_aes *aes, const uint8_t iv[16],
+                        uint8_t *data, size_t len)
 {
-    uint8_t S[256];
-    uint8_t j = 0;
-    for (int i = 0; i < 256; i++)
-        S[i] = (uint8_t)i;
-    for (int i = 0; i < 256; i++) {
-        j = (uint8_t)((j + S[i] + key[i % keylen]) & 0xff);
-        uint8_t tmp = S[i];
-        S[i] = S[j];
-        S[j] = tmp;
-    }
-    uint8_t ii = 0;
-    j = 0;
-    for (size_t k = 0; k < datalen; k++) {
-        ii = (uint8_t)((ii + 1) & 0xff);
-        j = (uint8_t)((j + S[ii]) & 0xff);
-        uint8_t tmp = S[ii];
-        S[ii] = S[j];
-        S[j] = tmp;
-        data[k] ^= S[(S[ii] + S[j]) & 0xff];
+    for (size_t offset = 0; offset < len; offset += 16) {
+        for (int i = 0; i < 16; i++)
+            data[offset + i] ^= iv[i];
+        pdf_aes_encrypt_block(aes, &data[offset]);
+        iv = &data[offset];
     }
 }
 
-/* ----- PDF 40-bit encryption key derivation ------------------------------
- */
+/* ----- SHA-256, SHA-384 & SHA-512 (FIPS 180-4) ----- */
 
-/* Pad or truncate password to 32 bytes using the PDF padding string */
-static void pdf_crypt_pad_password(const char *pwd, uint8_t out[32])
-{
-    size_t plen = pwd ? strlen(pwd) : 0;
-    if (plen > 32)
-        plen = 32;
-    if (pwd && plen > 0)
-        memcpy(out, pwd, plen);
-    if (plen < 32)
-        memcpy(out + plen, pdf_crypt_padding, 32 - plen);
-}
+/* Round constants & initial values. SHA-256 uses the top 32 bits of them */
+static const uint64_t pdf_sha2_k[80] = {
+    0x428a2f98d728ae22ull, 0x7137449123ef65cdull, 0xb5c0fbcfec4d3b2full,
+    0xe9b5dba58189dbbcull, 0x3956c25bf348b538ull, 0x59f111f1b605d019ull,
+    0x923f82a4af194f9bull, 0xab1c5ed5da6d8118ull, 0xd807aa98a3030242ull,
+    0x12835b0145706fbeull, 0x243185be4ee4b28cull, 0x550c7dc3d5ffb4e2ull,
+    0x72be5d74f27b896full, 0x80deb1fe3b1696b1ull, 0x9bdc06a725c71235ull,
+    0xc19bf174cf692694ull, 0xe49b69c19ef14ad2ull, 0xefbe4786384f25e3ull,
+    0x0fc19dc68b8cd5b5ull, 0x240ca1cc77ac9c65ull, 0x2de92c6f592b0275ull,
+    0x4a7484aa6ea6e483ull, 0x5cb0a9dcbd41fbd4ull, 0x76f988da831153b5ull,
+    0x983e5152ee66dfabull, 0xa831c66d2db43210ull, 0xb00327c898fb213full,
+    0xbf597fc7beef0ee4ull, 0xc6e00bf33da88fc2ull, 0xd5a79147930aa725ull,
+    0x06ca6351e003826full, 0x142929670a0e6e70ull, 0x27b70a8546d22ffcull,
+    0x2e1b21385c26c926ull, 0x4d2c6dfc5ac42aedull, 0x53380d139d95b3dfull,
+    0x650a73548baf63deull, 0x766a0abb3c77b2a8ull, 0x81c2c92e47edaee6ull,
+    0x92722c851482353bull, 0xa2bfe8a14cf10364ull, 0xa81a664bbc423001ull,
+    0xc24b8b70d0f89791ull, 0xc76c51a30654be30ull, 0xd192e819d6ef5218ull,
+    0xd69906245565a910ull, 0xf40e35855771202aull, 0x106aa07032bbd1b8ull,
+    0x19a4c116b8d2d0c8ull, 0x1e376c085141ab53ull, 0x2748774cdf8eeb99ull,
+    0x34b0bcb5e19b48a8ull, 0x391c0cb3c5c95a63ull, 0x4ed8aa4ae3418acbull,
+    0x5b9cca4f7763e373ull, 0x682e6ff3d6b2b8a3ull, 0x748f82ee5defb2fcull,
+    0x78a5636f43172f60ull, 0x84c87814a1f0ab72ull, 0x8cc702081a6439ecull,
+    0x90befffa23631e28ull, 0xa4506cebde82bde9ull, 0xbef9a3f7b2c67915ull,
+    0xc67178f2e372532bull, 0xca273eceea26619cull, 0xd186b8c721c0c207ull,
+    0xeada7dd6cde0eb1eull, 0xf57d4f7fee6ed178ull, 0x06f067aa72176fbaull,
+    0x0a637dc5a2c898a6ull, 0x113f9804bef90daeull, 0x1b710b35131c471bull,
+    0x28db77f523047d84ull, 0x32caab7b40c72493ull, 0x3c9ebe0a15c9bebcull,
+    0x431d67c49c100d4cull, 0x4cc5d4becb3e42b6ull, 0x597f299cfc657e2aull,
+    0x5fcb6fab3ad6faecull, 0x6c44198c4a475817ull,
+};
+static const uint64_t pdf_sha512_iv[8] = {
+    0x6a09e667f3bcc908ull, 0xbb67ae8584caa73bull, 0x3c6ef372fe94f82bull,
+    0xa54ff53a5f1d36f1ull, 0x510e527fade682d1ull, 0x9b05688c2b3e6c1full,
+    0x1f83d9abfb41bd6bull, 0x5be0cd19137e2179ull,
+};
+static const uint64_t pdf_sha384_iv[8] = {
+    0xcbbb9d5dc1059ed8ull, 0x629a292a367cd507ull, 0x9159015a3070dd17ull,
+    0x152fecd8f70e5939ull, 0x67332667ffc00b31ull, 0x8eb44a8768581511ull,
+    0xdb0c2e0d64f98fa7ull, 0x47b5481dbefa4fa4ull,
+};
 
-/*
- * Compute the encryption keys for PDF Standard Security Handler Rev. 2.
- * user_password : the "open" password (may be NULL/"" for no user password)
- * file_id       : first element of /ID array (exactly 8 bytes)
- * crypt         : output - encryption context (file key)
- * out_owner_key : output - 32-byte /O value for the encryption dictionary
- * out_user_key  : output - 32-byte /U value for the encryption dictionary
- * permissions   : /P value (signed 32-bit, stored little-endian)
- */
-static void
-pdf_crypt_compute_keys(const char *user_password, const uint8_t file_id[8],
-                       int32_t permissions, struct pdf_crypt *crypt,
-                       uint8_t out_owner_key[32], uint8_t out_user_key[32])
-{
-    uint8_t padded_user[32];
-    pdf_crypt_pad_password(user_password, padded_user);
-
-    /* Step 1: compute /O (owner key) */
-    /* MD5 of padded user password, take first 5 bytes as RC4 key */
-    uint8_t md5_out[16];
-    pdf_md5(padded_user, 32, md5_out);
-    /* RC4-encrypt the padded user password with the 5-byte key */
-    memcpy(out_owner_key, padded_user, 32);
-    pdf_rc4(md5_out, PDF_CRYPT_KEY_LEN, out_owner_key, 32);
-
-    /* Step 2: compute file encryption key */
-    /* MD5 of: padded_user + owner_key + P (LE 4 bytes) + file_id (8 bytes) */
-    uint8_t key_input[32 + 32 + 4 + 8];
-    memcpy(key_input, padded_user, 32);
-    memcpy(key_input + 32, out_owner_key, 32);
-    key_input[64] = (uint8_t)(permissions & 0xff);
-    key_input[65] = (uint8_t)((permissions & 0xff00) >> 8);
-    key_input[66] = (uint8_t)((permissions & 0xff0000) >> 16);
-    key_input[67] = (uint8_t)((permissions & 0xff000000) >> 24);
-    memcpy(key_input + 68, file_id, 8);
-    pdf_md5(key_input, 32 + 32 + 4 + 8, md5_out);
-    memcpy(crypt->file_key, md5_out, PDF_CRYPT_KEY_LEN);
-
-    /* Step 3: compute /U (user key) */
-    /* RC4-encrypt the padding string with the file encryption key */
-    memcpy(out_user_key, pdf_crypt_padding, 32);
-    pdf_rc4(crypt->file_key, PDF_CRYPT_KEY_LEN, out_user_key, 32);
-}
+/* Rotate a word right. Needs the word size (wbits) & mask to be in scope */
+#define PDF_ROR(x, n) ((((x) >> (n)) | ((x) << (wbits - (n)))) & mask)
+#define PDF_ROR2(x, r) (PDF_ROR(x, (r)[0]) ^ PDF_ROR(x, (r)[1]))
 
 /*
- * Derive the per-object RC4 key for object at obj_index (generation 0).
- * out_key must point to a buffer of at least PDF_CRYPT_KEY_LEN + 5 bytes.
- * Returns the key length (10 bytes for 40-bit base key).
+ * A digest_len of 32, 48 or 64 bytes gives SHA-256, SHA-384 or SHA-512.
+ * They are a single algorithm, which SHA-256 runs on 32 bit words.
  */
-static size_t pdf_crypt_object_key(const struct pdf_crypt *crypt,
-                                   int obj_index, uint8_t out_key[16])
+static void pdf_sha2(const uint8_t *data, size_t len, uint8_t *digest,
+                     size_t digest_len)
 {
-    uint8_t key_in[PDF_CRYPT_KEY_LEN + 5];
-    memcpy(key_in, crypt->file_key, PDF_CRYPT_KEY_LEN);
-    key_in[PDF_CRYPT_KEY_LEN + 0] = (uint8_t)(obj_index & 0xff);
-    key_in[PDF_CRYPT_KEY_LEN + 1] = (uint8_t)((obj_index >> 8) & 0xff);
-    key_in[PDF_CRYPT_KEY_LEN + 2] = (uint8_t)((obj_index >> 16) & 0xff);
-    key_in[PDF_CRYPT_KEY_LEN + 3] = 0; /* generation number low byte */
-    key_in[PDF_CRYPT_KEY_LEN + 4] = 0; /* generation number high byte */
-    uint8_t md5_out[16];
-    pdf_md5(key_in, sizeof(key_in), md5_out);
-    size_t keylen = PDF_CRYPT_KEY_LEN + 5; /* min(n+5, 16) = 10 for 40-bit */
-    memcpy(out_key, md5_out, keylen);
-    return keylen;
+    /* Rotations & shifts for each word size */
+    static const uint8_t rotations[2][12] = {
+        {7, 18, 3, 17, 19, 10, 6, 11, 25, 2, 13, 22},
+        {1, 8, 7, 19, 61, 6, 14, 18, 41, 28, 34, 39}};
+    const uint64_t *iv = (digest_len == 48) ? pdf_sha384_iv : pdf_sha512_iv;
+    const size_t wbytes = (digest_len == 32) ? 4 : 8;
+    const unsigned int wbits = 8 * (unsigned int)wbytes;
+    const unsigned int rounds = (wbytes == 4) ? 64 : 80;
+    const uint64_t mask = UINT64_MAX >> (64 - wbits);
+    const uint8_t *r = rotations[wbytes / 8];
+    const size_t block = 16 * wbytes;
+    const size_t rem = len % block;
+    const size_t whole = len - rem;
+    /* Padding is a 1 bit, zeros, and then the length in bits */
+    const size_t tail_len = block * (rem + 2 * wbytes < block ? 1 : 2);
+    uint8_t tail[2 * 128] = {0};
+    uint64_t h[8];
+
+    for (int i = 0; i < 8; i++)
+        h[i] = iv[i] >> (64 - wbits);
+    memcpy(tail, data + whole, rem);
+    tail[rem] = 0x80;
+    for (int i = 0; i < 8; i++)
+        tail[tail_len - 1 - i] = (uint8_t)(((uint64_t)len * 8) >> (8 * i));
+
+    for (size_t pos = 0; pos < whole + tail_len; pos += block) {
+        const uint8_t *p = pos < whole ? &data[pos] : &tail[pos - whole];
+        uint64_t w[80], v[8];
+
+        for (size_t i = 0; i < 16 * wbytes; i++)
+            w[i / wbytes] = ((i % wbytes) ? w[i / wbytes] << 8 : 0) | p[i];
+        for (unsigned int i = 16; i < rounds; i++) {
+            const uint64_t a = w[i - 15], b = w[i - 2];
+            const uint64_t s0 = PDF_ROR2(a, r) ^ (a >> r[2]);
+            const uint64_t s1 = PDF_ROR2(b, r + 3) ^ (b >> r[5]);
+
+            w[i] = (w[i - 16] + s0 + w[i - 7] + s1) & mask;
+        }
+
+        memcpy(v, h, sizeof(v));
+        for (unsigned int i = 0; i < rounds; i++) {
+            const uint64_t k = pdf_sha2_k[i] >> (64 - wbits);
+            const uint64_t ch = (v[4] & v[5]) ^ (~v[4] & v[6]);
+            const uint64_t maj = (v[0] & (v[1] | v[2])) | (v[1] & v[2]);
+            const uint64_t s1 = PDF_ROR2(v[4], r + 6) ^ PDF_ROR(v[4], r[8]);
+            const uint64_t s0 = PDF_ROR2(v[0], r + 9) ^ PDF_ROR(v[0], r[11]);
+            const uint64_t t1 = v[7] + s1 + ch + k + w[i];
+
+            memmove(&v[1], &v[0], 7 * sizeof(v[0]));
+            v[4] = (v[4] + t1) & mask;
+            v[0] = (t1 + s0 + maj) & mask;
+        }
+        for (int i = 0; i < 8; i++)
+            h[i] = (h[i] + v[i]) & mask;
+    }
+
+    for (size_t i = 0; i < digest_len; i++) {
+        const size_t shift = 8 * (wbytes - 1 - i % wbytes);
+        digest[i] = (uint8_t)(h[i / wbytes] >> shift);
+    }
 }
 
-/*
- * Encrypt (or decrypt - RC4 is symmetric) data in-place for a given object.
- */
-static void pdf_crypt_data(const struct pdf_crypt *crypt, int obj_index,
-                           uint8_t *data, size_t len)
+/* Fill buf with random bytes from the operating system. The file is only as
+ * secure as these, so there is deliberately no fallback such as rand() */
+static bool pdf_random(uint8_t *buf, size_t len)
 {
-    uint8_t key[16];
-    size_t keylen = pdf_crypt_object_key(crypt, obj_index, key);
-    pdf_rc4(key, keylen, data, len);
+#if defined(_WIN32)
+    for (size_t i = 0; i < len; i++) {
+        unsigned int value;
+
+        if (rand_s(&value) != 0)
+            return false;
+        buf[i] = (uint8_t)value;
+    }
+    return true;
+#else
+    FILE *fp = fopen("/dev/urandom", "rb");
+    size_t nread;
+
+    if (!fp)
+        return false;
+    nread = fread(buf, 1, len, fp);
+    fclose(fp);
+    return nread == len;
+#endif
 }
 
+/* Passwords are truncated to this many bytes */
+#define PDF_CRYPT_MAX_PASSWORD 127
+
 /*
- * Encrypt a string and write it to fp as a PDF hex string <hexbytes>.
- * Returns false on allocation failure (caller should treat the PDF as
- * invalid).
+ * The password hash of ISO 32000-2 algorithm 2.B. udata is the 48 byte /U
+ * string for the owner password, else NULL. Returns false if out of memory.
  */
-static bool pdf_crypt_write_string(const struct pdf_crypt *crypt,
-                                   int obj_index, const char *str, FILE *fp)
+static bool pdf_crypt_hash(const char *password, size_t password_len,
+                           const uint8_t salt[8], const uint8_t *udata,
+                           uint8_t hash[32])
 {
-    size_t slen = strlen(str);
-    uint8_t *buf = (uint8_t *)malloc(slen + 1);
+    const size_t udata_len = udata ? 48 : 0;
+    uint8_t k[64];
+    size_t k_len = 32;
+    /* Large enough for 64 repetitions of password + k + udata */
+    uint8_t *buf = (uint8_t *)malloc(64 * (PDF_CRYPT_MAX_PASSWORD + 64 + 48));
+
     if (!buf)
         return false;
-    memcpy(buf, str, slen);
-    pdf_crypt_data(crypt, obj_index, buf, slen);
-    fputc('<', fp);
-    for (size_t i = 0; i < slen; i++)
-        fprintf(fp, "%02x", buf[i]);
-    fputc('>', fp);
+
+    memcpy(buf, password, password_len);
+    memcpy(buf + password_len, salt, 8);
+    if (udata)
+        memcpy(buf + password_len + 8, udata, udata_len);
+    pdf_sha2(buf, password_len + 8 + udata_len, k, k_len);
+
+    for (unsigned int round = 1;; round++) {
+        const size_t seq_len = password_len + k_len + udata_len;
+        const size_t len = 64 * seq_len;
+        struct pdf_aes aes;
+        unsigned int sum = 0;
+
+        memcpy(buf, password, password_len);
+        memcpy(buf + password_len, k, k_len);
+        if (udata)
+            memcpy(buf + password_len + k_len, udata, udata_len);
+        for (int i = 1; i < 64; i++)
+            memcpy(buf + i * seq_len, buf, seq_len);
+
+        /* AES-128 with the first half of k as the key, the second as IV */
+        pdf_aes_init(&aes, k, 16);
+        pdf_aes_cbc(&aes, k + 16, buf, len);
+
+        /* The first 16 bytes, as a big endian number modulo 3, choose the
+         * hash. As 256 mod 3 is 1, that is the sum of the bytes modulo 3 */
+        for (int i = 0; i < 16; i++)
+            sum += buf[i];
+        k_len = 32 + 16 * (sum % 3);
+        pdf_sha2(buf, len, k, k_len);
+
+        if (round >= 64 && buf[len - 1] <= round - 32)
+            break;
+    }
+
+    memcpy(hash, k, 32);
     free(buf);
     return true;
+}
+
+/*
+ * Generate a new file key, and the encryption dictionary entries that allow
+ * it to be recovered with the password. Returns false (pdf error is set)
+ */
+static bool pdf_crypt_init(struct pdf_doc *pdf, struct pdf_crypt *crypt,
+                           const char *password)
+{
+    static const uint8_t zero_iv[16] = {0};
+    /* File key, user salts, owner salts, /Perms filler */
+    uint8_t rnd[32 + 16 + 16 + 4];
+    size_t password_len;
+
+    if (!password)
+        password = "";
+
+    /* Passwords are UTF-8 that has been through SASLprep (RFC 4013), which
+     * leaves printable ASCII untouched. Accept only that, rather than
+     * carrying the Unicode tables needed for anything else. */
+    for (password_len = 0; password[password_len]; password_len++) {
+        if (password[password_len] < 0x20 || password[password_len] > 0x7e) {
+            pdf_set_err(pdf, -EINVAL, "Password must be printable ASCII");
+            return false;
+        }
+    }
+    if (password_len > PDF_CRYPT_MAX_PASSWORD)
+        password_len = PDF_CRYPT_MAX_PASSWORD;
+
+    if (!pdf_random(rnd, sizeof(rnd))) {
+        pdf_set_err(pdf, -EIO, "No random number source for encryption");
+        return false;
+    }
+
+    /* Algorithms 8 & 9: the validation string and wrapped file key for the
+     * user password, then for the owner password (which also hashes /U).
+     * We are only given one password, so it is used as both. */
+    for (int owner = 0; owner < 2; owner++) {
+        /* The validation salt, then the key salt */
+        const uint8_t *salts = &rnd[32 + 16 * owner];
+        const uint8_t *udata = owner ? crypt->u : NULL;
+        uint8_t *validation = owner ? crypt->o : crypt->u;
+        uint8_t *wrapped = owner ? crypt->oe : crypt->ue;
+        struct pdf_aes aes;
+        uint8_t key[32];
+
+        if (!pdf_crypt_hash(password, password_len, salts, udata,
+                            validation) ||
+            !pdf_crypt_hash(password, password_len, salts + 8, udata, key)) {
+            pdf_set_err(pdf, -ENOMEM, "Out of memory deriving keys");
+            return false;
+        }
+        memcpy(validation + 32, salts, 16);
+        pdf_aes_init(&aes, key, sizeof(key));
+        memcpy(wrapped, rnd, 32);
+        pdf_aes_cbc(&aes, zero_iv, wrapped, 32);
+    }
+
+    /* Algorithm 10: /P (-4, everything is permitted), 0xffffffff, T as the
+     * metadata is encrypted, "adb" & filler, encrypted with the file key */
+    pdf_aes_init(&crypt->aes, rnd, 32);
+    memcpy(crypt->perms, "\xfc\xff\xff\xff\xff\xff\xff\xffTadb", 12);
+    memcpy(&crypt->perms[12], &rnd[64], 4);
+    pdf_aes_encrypt_block(&crypt->aes, crypt->perms);
+
+    return true;
+}
+
+/*
+ * Encrypt the contents of a string or stream with the file key: a random 16
+ * byte IV, followed by the PKCS#7 padded data, AES-256-CBC encrypted.
+ * Returns *out_len bytes for the caller to free, or NULL (pdf error is set)
+ */
+static uint8_t *pdf_crypt_data(struct pdf_doc *pdf,
+                               const struct pdf_crypt *crypt,
+                               const void *data, size_t len, size_t *out_len)
+{
+    const size_t pad = 16 - (len % 16);
+    uint8_t *buf = (uint8_t *)malloc(16 + len + pad);
+
+    if (!buf || !pdf_random(buf, 16)) {
+        pdf_set_err(pdf, buf ? -EIO : -ENOMEM, "Unable to encrypt data");
+        free(buf);
+        return NULL;
+    }
+    memcpy(buf + 16, data, len);
+    memset(buf + 16 + len, (int)pad, pad);
+    pdf_aes_cbc(&crypt->aes, buf, buf + 16, len + pad);
+    *out_len = 16 + len + pad;
+    return buf;
 }
 
 /*
  * Write a stream object (OBJ_stream or OBJ_image) to fp with the stream
- * content RC4-encrypted.  The dictionary header and endstream trailer are
- * written verbatim; only the payload bytes are encrypted.
- * Returns false on allocation failure (content is skipped, not written in
- * plain text).
+ * content encrypted. That makes it longer, so /Length is replaced, but the
+ * dictionary is otherwise written as-is, and so must not contain strings.
+ * Returns < 0 on failure (pdf error is set), with nothing written.
  */
-static bool pdf_crypt_write_stream(const struct pdf_crypt *crypt,
-                                   int obj_index, const struct dstr *stream,
-                                   FILE *fp)
+static int pdf_crypt_write_stream(struct pdf_doc *pdf,
+                                  const struct pdf_crypt *crypt,
+                                  const struct dstr *stream, FILE *fp)
 {
+    static const char length_key[] = "/Length ";
+    static const char marker[] = "stream\r\n";
+    static const char footer[] = "\r\nendstream\r\n";
     const char *raw = stream->data ? stream->data : stream->static_data;
-    size_t total = dstr_len(stream);
-    const char *stream_marker = "stream\r\n";
-    size_t marker_len = strlen(stream_marker);
-    const char *footer = "\r\nendstream\r\n";
-    size_t footer_len = strlen(footer);
+    const size_t total = dstr_len(stream);
+    /* The first "stream\r\n" marks the end of the dictionary */
+    const char *dict_end = strstr(raw, marker);
+    const char *length = strstr(raw, length_key);
+    const char *payload, *length_end;
+    size_t enc_len;
+    uint8_t *enc;
 
-    /* Find the first "stream\r\n" — marks the end of the dictionary header */
-    const char *hdr_end = strstr(raw, stream_marker);
-    if (!hdr_end ||
-        total < (size_t)(hdr_end - raw) + marker_len + footer_len) {
-        /* Unexpected format: write empty stream to avoid leaking data */
-        fwrite(raw, 1, (size_t)(hdr_end ? hdr_end - raw + marker_len : 0),
-               fp);
-        fwrite(footer, 1, footer_len, fp);
-        return false;
-    }
+    if (!dict_end || !length || length > dict_end ||
+        total < (size_t)(dict_end - raw) + strlen(marker) + strlen(footer))
+        return pdf_set_err(pdf, -EINVAL, "Malformed stream object");
 
-    size_t hdr_len = (size_t)(hdr_end - raw) + marker_len;
-    size_t content_len = total - hdr_len - footer_len;
+    payload = dict_end + strlen(marker);
+    enc = pdf_crypt_data(pdf, crypt, payload,
+                         total - (size_t)(payload - raw) - strlen(footer),
+                         &enc_len);
+    if (!enc)
+        return pdf->errval;
 
-    /* Write the dictionary header unchanged */
-    fwrite(raw, 1, hdr_len, fp);
+    length += strlen(length_key);
+    length_end = length + strspn(length, "0123456789");
+    fwrite(raw, 1, (size_t)(length - raw), fp);
+    fprintf(fp, "%zu", enc_len);
+    fwrite(length_end, 1, (size_t)(payload - length_end), fp);
+    fwrite(enc, 1, enc_len, fp);
+    fwrite(footer, 1, strlen(footer), fp);
+    free(enc);
 
-    /* Encrypt the payload and write it */
-    uint8_t *buf = (uint8_t *)malloc(content_len + 1);
-    if (!buf) {
-        /* Encryption failed due to OOM - skip remaining content to avoid
-         * writing unencrypted stream data */
-        fwrite(footer, 1, footer_len, fp);
-        return false;
-    }
-    memcpy(buf, raw + hdr_len, content_len);
-    pdf_crypt_data(crypt, obj_index, buf, content_len);
-    fwrite(buf, 1, content_len, fp);
-    free(buf);
-
-    /* Write the endstream trailer unchanged */
-    fwrite(footer, 1, footer_len, fp);
-    return true;
+    return 0;
 }
 
 /*
  * Internal implementation used by both pdf_save_file and
- * pdf_save_file_encrypted.  When crypt is NULL the file is written as a
+ * pdf_save_encrypted.  When crypt is NULL the file is written as a
  * plain PDF (PDF 1.3).  When crypt is non-NULL the stream and string content
- * is RC4-encrypted, an encryption dictionary object is appended, and the
- * trailer references it (PDF 1.4).
- *
- * file_id is only used when crypt is non-NULL: it must be the same 8 bytes
- * that were passed to pdf_crypt_compute_keys, so the trailer /ID element
- * matches the bytes used for key derivation.
+ * is encrypted, an encryption dictionary object is appended, and the
+ * trailer references it (PDF 1.7 with Adobe extension level 8).
  */
 static int pdf_save_file_internal(struct pdf_doc *pdf, FILE *fp,
-                                  const struct pdf_crypt *crypt,
-                                  const uint8_t *owner_key,
-                                  const uint8_t *user_key,
-                                  int32_t permissions, const uint8_t *file_id)
+                                  const struct pdf_crypt *crypt)
 {
     int xref_offset;
     int xref_count = 0;
-    uint64_t id2;
+    int err = 0;
+    uint64_t id1, id2;
     time_t now = time(NULL);
     char saved_locale[32];
 
     force_locale(saved_locale, sizeof(saved_locale));
 
-    fprintf(fp, crypt ? "%%PDF-1.4\r\n" : "%%PDF-1.3\r\n");
+    fprintf(fp, crypt ? "%%PDF-1.7\r\n" : "%%PDF-1.3\r\n");
     /* Hibit bytes */
     fprintf(fp, "%c%c%c%c%c\r\n", 0x25, 0xc7, 0xec, 0x8f, 0xa2);
 
     /* Write all objects (encrypted or plain) */
-    for (int i = 0; i < flexarray_size(&pdf->objects); i++)
-        if (pdf_save_object_internal(pdf, fp, i, crypt) >= 0)
+    for (int i = 0; i < flexarray_size(&pdf->objects); i++) {
+        int e = pdf_save_object_internal(pdf, fp, i, crypt);
+        if (e >= 0)
             xref_count++;
+        else if (e != -ENOENT) /* Unused objects are skipped */
+            err = e;
+    }
 
     /* For encrypted output: append the encryption dictionary object */
     int encrypt_obj_index = flexarray_size(&pdf->objects);
@@ -2389,16 +2553,21 @@ static int pdf_save_file_internal(struct pdf_doc *pdf, FILE *fp,
         fprintf(fp, "%d 0 obj\r\n", encrypt_obj_index);
         fprintf(fp, "<<\r\n"
                     "  /Filter /Standard\r\n"
-                    "  /V 1\r\n"
-                    "  /R 2\r\n"
-                    "  /O <");
-        for (int i = 0; i < 32; i++)
-            fprintf(fp, "%02x", owner_key[i]);
-        fprintf(fp, ">\r\n  /U <");
-        for (int i = 0; i < 32; i++)
-            fprintf(fp, "%02x", user_key[i]);
-        fprintf(fp, ">\r\n  /P %d\r\n", permissions);
-        fprintf(fp, ">>\r\nendobj\r\n");
+                    "  /V 5\r\n"
+                    "  /R 6\r\n"
+                    "  /Length 256\r\n"
+                    "  /CF << /StdCF << /CFM /AESV3 /AuthEvent /DocOpen "
+                    "/Length 32 >> >>\r\n"
+                    "  /StmF /StdCF\r\n"
+                    "  /StrF /StdCF\r\n"
+                    "  /P -4");
+        pdf_print_hex(fp, "\r\n  /O ", crypt->o, sizeof(crypt->o));
+        pdf_print_hex(fp, "\r\n  /OE ", crypt->oe, sizeof(crypt->oe));
+        pdf_print_hex(fp, "\r\n  /U ", crypt->u, sizeof(crypt->u));
+        pdf_print_hex(fp, "\r\n  /UE ", crypt->ue, sizeof(crypt->ue));
+        pdf_print_hex(fp, "\r\n  /Perms ", crypt->perms,
+                      sizeof(crypt->perms));
+        fprintf(fp, "\r\n>>\r\nendobj\r\n");
         xref_count++;
     }
 
@@ -2427,69 +2596,22 @@ static int pdf_save_file_internal(struct pdf_doc *pdf, FILE *fp,
             xref_count + 1);
     fprintf(fp, "/Root %d 0 R\r\n", catalog->index);
     fprintf(fp, "/Info %d 0 R\r\n", info_obj->index);
-    if (crypt) {
+    if (crypt)
         fprintf(fp, "/Encrypt %d 0 R\r\n", encrypt_obj_index);
-        /* Write the /ID using the exact file_id bytes used for key derivation
-         * (8 bytes each element). Use same bytes for both elements. */
-        fprintf(fp, "/ID [<");
-        for (int i = 0; i < 8; i++)
-            fprintf(fp, "%02x", file_id[i]);
-        fprintf(fp, "> <");
-        for (int i = 0; i < 8; i++)
-            fprintf(fp, "%02x", file_id[i]);
-        fprintf(fp, ">]\r\n");
-    } else {
-        uint64_t id1;
-        id1 = hash(5381, info_obj->info, sizeof(struct pdf_info));
-        id1 = hash(id1, &xref_count, sizeof(xref_count));
-        fprintf(fp, "/ID [<%016" PRIx64 "> <%016" PRIx64 ">]\r\n", id1, id2);
-    }
+    id1 = hash(5381, info_obj->info, sizeof(struct pdf_info));
+    id1 = hash(id1, &xref_count, sizeof(xref_count));
+    fprintf(fp, "/ID [<%016" PRIx64 "> <%016" PRIx64 ">]\r\n", id1, id2);
     fprintf(fp, ">>\r\nstartxref\r\n");
     fprintf(fp, "%d\r\n", xref_offset);
     fprintf(fp, "%%%%EOF\r\n");
 
     restore_locale(saved_locale);
-    return 0;
+    return err;
 }
 
 int pdf_save_file(struct pdf_doc *pdf, FILE *fp)
 {
-    return pdf_save_file_internal(pdf, fp, NULL, NULL, NULL, 0, NULL);
-}
-
-static int pdf_save_file_encrypted(struct pdf_doc *pdf, FILE *fp,
-                                   const char *user_password)
-{
-    /* Pre-count objects (including the encrypt dict) to build the file ID
-     * that is used for key derivation. */
-    int xref_count = 0;
-    for (int i = 0; i < flexarray_size(&pdf->objects); i++) {
-        const struct pdf_object *o = pdf_get_object(pdf, i);
-        if (o && o->type != OBJ_none)
-            xref_count++;
-    }
-    xref_count++; /* for the encryption dictionary object */
-
-    const struct pdf_object *info_obj = pdf_find_first_object(pdf, OBJ_info);
-    uint64_t id1 = hash(5381, info_obj->info, sizeof(struct pdf_info));
-    id1 = hash(id1, &xref_count, sizeof(xref_count));
-
-    /* Convert id1 to 8 bytes big-endian — these are the exact bytes written
-     * to the PDF's /ID first element and used for key derivation. */
-    uint8_t file_id[8];
-    for (int i = 0; i < 8; i++)
-        file_id[i] = (uint8_t)((id1 >> (56 - 8 * i)) & 0xff);
-
-    /* Derive encryption keys */
-    struct pdf_crypt crypt;
-    uint8_t owner_key[32], user_key[32];
-    /* P = -4 (0xFFFFFFFC): all operations permitted once opened */
-    int32_t permissions = -4;
-    pdf_crypt_compute_keys(user_password, file_id, permissions, &crypt,
-                           owner_key, user_key);
-
-    return pdf_save_file_internal(pdf, fp, &crypt, owner_key, user_key,
-                                  permissions, file_id);
+    return pdf_save_file_internal(pdf, fp, NULL);
 }
 
 int pdf_save(struct pdf_doc *pdf, const char *filename)
@@ -5482,21 +5604,28 @@ static int pdf_add_png_data(struct pdf_doc *pdf, struct pdf_object *page,
             pdf_set_err(pdf, -EINVAL, "Indexed PNG contains no palette");
             goto free_buffers;
         }
-        // Write the color palette to the color_palette buffer
-        dstr_printf(&colour_space,
-                    "[ /Indexed\r\n"
-                    "  /DeviceRGB\r\n"
-                    "  %zu\r\n"
-                    "  <",
-                    palette_buffer_length - 1);
+        // Write the color palette to a stream of its own: as a string in
+        // the image dictionary it would be left unencrypted
+        obj = pdf_add_object(pdf, OBJ_stream);
+        if (!obj)
+            goto free_buffers;
+        dstr_printf(&colour_space, "[ /Indexed /DeviceRGB %zu %d 0 R ]",
+                    palette_buffer_length - 1, obj->index);
+        dstr_printf(&obj->stream.stream, "<< /Length %zu >>stream\r\n",
+                    palette_buffer_length * 3);
         // write individual paletter values
         // the index value for every RGB value is determined by its position
         // (0, 1, 2, ...)
         for (size_t i = 0; i < palette_buffer_length; i++) {
-            dstr_printf(&colour_space, "%02X%02X%02X ", palette_buffer[i].red,
-                        palette_buffer[i].green, palette_buffer[i].blue);
+            const uint8_t rgb[3] = {palette_buffer[i].red,
+                                    palette_buffer[i].green,
+                                    palette_buffer[i].blue};
+            dstr_append_data(&obj->stream.stream, rgb, sizeof(rgb));
         }
-        dstr_append(&colour_space, ">\r\n]");
+        if (dstr_append(&obj->stream.stream, "\r\nendstream\r\n") < 0) {
+            pdf_set_err(pdf, -ENOMEM, "No memory for PNG palette");
+            goto free_buffers;
+        }
         break;
 
     default:
@@ -5783,8 +5912,13 @@ int pdf_add_image_file(struct pdf_doc *pdf, struct pdf_object *page, float x,
 int pdf_save_encrypted(struct pdf_doc *pdf, const char *filename,
                        const char *password)
 {
+    struct pdf_crypt crypt;
     FILE *fp;
     int e;
+
+    /* Before the file is created, so a bad password leaves it untouched */
+    if (!pdf_crypt_init(pdf, &crypt, password))
+        return pdf_get_errval(pdf);
 
     if (filename == NULL)
         fp = stdout;
@@ -5792,7 +5926,7 @@ int pdf_save_encrypted(struct pdf_doc *pdf, const char *filename,
         return pdf_set_err(pdf, -errno, "Unable to open '%s': %s", filename,
                            strerror(errno));
 
-    e = pdf_save_file_encrypted(pdf, fp, password);
+    e = pdf_save_file_internal(pdf, fp, &crypt);
 
     if (fp != stdout) {
         if (fclose(fp) != 0)

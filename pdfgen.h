@@ -877,13 +877,21 @@ int pdf_parse_image_header(struct pdf_img_info *info, const uint8_t *data,
 
 /**
  * Save the given pdf document to the supplied filename with password
- * protection. The document content is encrypted using RC4 40-bit encryption
- * (PDF Standard Security Handler revision 2) so that a password is required
- * to open the document in a PDF viewer.
+ * protection. The document content is encrypted using AES-256 (PDF Standard
+ * Security Handler revision 6, as defined by PDF 2.0/ISO 32000-2) so that a
+ * password is required to open the document in a PDF viewer.
+ *
+ * The encryption keys come from the operating system's random number
+ * generator (/dev/urandom, or rand_s on Windows). Saving fails if that is
+ * not available.
+ *
+ * Encryption keeps the content confidential, but does not authenticate it:
+ * somebody who can modify the file can alter it without the password.
  * @param pdf PDF document to save
  * @param filename Name of the file to store the PDF into (NULL for stdout)
  * @param password Password required to open the document (may be empty or
- *                 NULL for no password)
+ *                 NULL for no password). Must be printable ASCII, of which
+ *                 the first 127 characters are used
  * @return < 0 on failure, >= 0 on success
  */
 int pdf_save_encrypted(struct pdf_doc *pdf, const char *filename,

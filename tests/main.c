@@ -240,6 +240,13 @@ static int error_path_tests(void)
     CHECK(pdf_save(doc, "/nonexistent-directory/output.pdf") < 0);
     CHECK(pdf_save_encrypted(doc, "/nonexistent-directory/o.pdf", "x") < 0);
 
+    /* Passwords must be printable ASCII; only 127 characters are used */
+    CHECK(pdf_save_encrypted(doc, "output_bad.pdf", "p\xc3\xa4ssword") < 0);
+    CHECK(pdf_save_encrypted(doc, "output_bad.pdf", "pass\tword") < 0);
+    CHECK(pdf_save_encrypted(doc, "/nonexistent-directory/o.pdf", big) < 0);
+    /* No password: the file is encrypted, but opens without one */
+    CHECK(pdf_save_encrypted(doc, "output_encrypted_nopw.pdf", NULL) >= 0);
+
     pdf_destroy(doc);
     return 0;
 }

@@ -29,6 +29,36 @@ run "pdftotext" pdftotext -layout output.pdf
 run "pdftk" pdftk output.pdf dump_data output output.pdftk
 run "pdftotext_encrypted" pdftotext -layout -upw secret output_encrypted.pdf output_encrypted.txt
 
+# The encrypted output must be valid, standards compliant PDF: qpdf has to
+# open it with no errors or warnings, and agree that it is AES-256 (AESv3)
+# using the PDF 2.0 standard security handler (R = 6)
+run "qpdf check encrypted" sh -c "qpdf --check --password=secret output_encrypted.pdf > output_encrypted.qpdf"
+run "check encryption revision" grep -q "^R = 6$" output_encrypted.qpdf
+run "check stream encryption" grep -q "^stream encryption method: AESv3$" output_encrypted.qpdf
+run "check string encryption" grep -q "^string encryption method: AESv3$" output_encrypted.qpdf
+run "check user password" grep -q "^Supplied password is user password$" output_encrypted.qpdf
+run "check owner password" grep -q "^Supplied password is owner password$" output_encrypted.qpdf
+run "qpdf check encrypted nopw" sh -c "qpdf --check output_encrypted_nopw.pdf > /dev/null"
+# Exits with 0 only if the file cannot be opened with the password given
+run "check password is required" qpdf --requires-password output_encrypted.pdf
+run "check wrong password is rejected" qpdf --requires-password --password=wrong output_encrypted.pdf
+
+# Decrypting with qpdf must give back exactly what is in the plain output:
+# every string and stream, byte for byte. Both are rewritten by qpdf, so
+# that they are laid out the same way. Only the trailer may differ, as it
+# holds each file's own /ID
+QPDF_REWRITE="--static-id --stream-data=preserve --force-version=1.7.8"
+same_content() {
+	grep -a -v "^trailer" "$1" > output_compare.pdf
+	grep -a -v "^trailer" "$2" | cmp output_compare.pdf -
+}
+run "qpdf rewrite plain" qpdf $QPDF_REWRITE output.pdf output_rewritten.pdf
+run "qpdf decrypt" qpdf $QPDF_REWRITE --decrypt --password=secret output_encrypted.pdf output_decrypted.pdf
+run "check decrypted content" same_content output_rewritten.pdf output_decrypted.pdf
+
+# A different reader (poppler) must get the same text out of it too
+run "check encrypted text" cmp output.txt output_encrypted.txt
+
 # Produces output.ppm
 run "pdfppm-p4" pdftoppm -f 4 -l 4 -singlefile output.pdf output
 

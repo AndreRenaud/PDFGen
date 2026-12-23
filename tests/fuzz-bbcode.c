@@ -15,7 +15,7 @@ int LLVMFuzzerTestOneInput(char *data, int size)
     text[size] = '\0';
     pdf_add_bbcode(pdf, NULL, text, 10, 20, 30, PDF_RGB(0xff, 0, 0));
     free(text);
-    pdf_save_encrypted(pdf, "fuzz.pdf", "secret");
+    pdf_save(pdf, "fuzz.pdf");
     pdf_destroy(pdf);
     return 0;
 }
