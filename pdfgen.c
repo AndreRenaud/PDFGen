@@ -2900,7 +2900,8 @@ static int pdf_add_text_spacing(struct pdf_doc *pdf, struct pdf_object *page,
     if (!len)
         return 0;
 
-    dstr_append(&str, "BT ");
+    /* q & Q keep the transparency local to this text */
+    dstr_append(&str, "q BT ");
     dstr_printf(&str, "/GS%d gs ", alpha);
     if (angle != 0) {
         dstr_printf(&str, "%f %f %f %f %f %f Tm ", cosf(angle), sinf(angle),
@@ -2971,7 +2972,7 @@ static int pdf_add_text_spacing(struct pdf_doc *pdf, struct pdf_object *page,
         dstr_append(&str, ") Tj ");
     }
 
-    dstr_append(&str, "ET");
+    dstr_append(&str, "ET Q");
 
     ret = pdf_add_stream(pdf, page, dstr_data(&str));
     dstr_free(&str);
@@ -3024,12 +3025,14 @@ static int pdf_bbcode_flush(struct pdf_doc *pdf, struct pdf_object *page,
 
     if (!dstr_len(run))
         return 0;
-    /* Restyle the built-in font families; TTF fonts have no variants */
+    /* Restyle the built-in font families; other fonts have no variants */
     if (!pdf->current_font->font.is_ttf) {
-        int family = strncasecmp(name, "Times", 5) == 0     ? 1
+        int family = strncasecmp(name, "Helvetica", 9) == 0 ? 0
+                     : strncasecmp(name, "Times", 5) == 0   ? 1
                      : strncasecmp(name, "Courier", 7) == 0 ? 2
-                                                            : 0;
-        if ((e = pdf_set_font(pdf, styles[family][state->style])) < 0)
+                                                            : -1;
+        if (family >= 0 &&
+            (e = pdf_set_font(pdf, styles[family][state->style])) < 0)
             return e;
     }
     if ((e = pdf_add_text(pdf, page, dstr_data(run), size, *xoff, yoff,
@@ -3584,7 +3587,17 @@ int pdf_add_text_wrap(struct pdf_doc *pdf, struct pdf_object *page,
             }
 
             if (align != PDF_ALIGN_NO_WRITE) {
-                pdf_add_text_spacing(pdf, page, line, size, xoff_align, yoff,
+                float xline = xoff_align, yline = yoff;
+
+                /* Rotate the line about the start of the text */
+                if (angle != 0) {
+                    const float dx = xoff_align - xoff;
+                    const float dy = yoff - orig_yoff;
+
+                    xline = xoff + dx * cosf(angle) - dy * sinf(angle);
+                    yline = orig_yoff + dx * sinf(angle) + dy * cosf(angle);
+                }
+                pdf_add_text_spacing(pdf, page, line, size, xline, yline,
                                      colour, char_spacing, angle);
             }
 

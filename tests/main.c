@@ -137,7 +137,8 @@ static int error_path_tests(void)
     CHECK(pdf_set_font_ttf(doc, "data/Ithaca.ttf") != NULL);
     CHECK(TEXT("bad \xff utf8") < 0);
     CHECK(WIDTH(NULL, "\xff") < 0);
-    CHECK(pdf_set_font(doc, "Helvetica") >= 0);
+    /* tests.sh makes sure that bbcode does not replace Symbol */
+    CHECK(pdf_set_font(doc, "Symbol") >= 0);
 
     /* Text wrapping: alignments, oversized lines & impossible wraps */
     CHECK(WRAP("Right aligned text", 200, PDF_ALIGN_RIGHT) >= 0);
@@ -639,6 +640,9 @@ int main(int argc, char *argv[])
 
     // Switch back to a standard font
     pdf_set_font(pdf, "Times-Roman");
+    // tests.sh finds the second line of this rotated text
+    pdf_add_text_wrap(pdf, NULL, "1234 5678", 10, 400, 600, M_PI / 2,
+                      PDF_BLACK, 30, PDF_ALIGN_RIGHT, NULL);
 
     pdf_save(pdf, "output.pdf");
 

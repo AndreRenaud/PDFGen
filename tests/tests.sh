@@ -62,6 +62,13 @@ run "check encrypted text" cmp output.txt output_encrypted.txt
 # Produces output.ppm
 run "pdfppm-p4" pdftoppm -f 4 -l 4 -singlefile output.pdf output
 
+# The polygon after the transparent text on page 1 must be opaque
+run "check alpha" sh -c "pdftoppm -r 72 -f 1 -l 1 -x 410 -y 392 -W 1 -H 1 output.pdf | tail -c 3 | od -An -tu1 | grep -q '255 *119 *119'"
+# The lines of rotated text must rotate together
+run "check rotated wrap" grep -a -q " 410.000000 610.000000 Tm" output.pdf
+# bbcode must not replace the Symbol font with Helvetica
+run_fail "check bbcode font" grep -a -q "/BaseFont /Helvetica" output_encrypted_nopw.pdf
+
 # Check for various output strings
 run "check utf8 characters" grep -q "Special characters: €ÜŽžŠšÁáüöäÄÜÖß" output.txt
 run "check utf8 characters encrypted" grep -q "Special characters: €ÜŽžŠšÁáüöäÄÜÖß" output_encrypted.txt

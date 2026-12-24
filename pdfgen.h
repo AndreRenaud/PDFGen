@@ -507,7 +507,7 @@ int pdf_add_text_rotate(struct pdf_doc *pdf, struct pdf_object *page,
  * @param size Point size of the font
  * @param xoff X location to put it in
  * @param yoff Y location to put it in
- * @param angle Rotation angle of text (in radians)
+ * @param angle Rotation angle of the text about xoff, yoff (in radians)
  * @param colour Colour to draw the text
  * @param wrap_width Width at which to wrap the text
  * @param align Text alignment (see PDF_ALIGN_xxx)
@@ -528,7 +528,7 @@ int pdf_add_text_wrap(struct pdf_doc *pdf, struct pdf_object *page,
  * enclosing state. Unrecognised or mismatched tags are rendered as literal
  * text.
  * Bold/italic switch to the matching style of the current built-in font's
- * family (Helvetica/Times/Courier); they have no effect on TTF fonts.
+ * family (Helvetica/Times/Courier); they have no effect on other fonts.
  * @param pdf PDF document to add to
  * @param page Page to add object to (NULL => most recently added page)
  * @param text bbcode-formatted string to display
